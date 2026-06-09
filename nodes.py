@@ -758,11 +758,209 @@ class _BatchOps(io.ComfyNode):
         return io.NodeOutput(batch)
 
 
+FOR_LOOP_NUM_LIST_INPUTS = 4    # number of LIST sockets to iterate
+FOR_LOOP_NUM_VALUE_INPUTS = 4   # number of scalar feedback sockets
+
+def _unwrap_list_input(x):
+    """Under is_input_list, unwrap 1-element scalar lists; empty lists become None."""
+    if isinstance(x, list):
+        return x[0] if x else None
+    return x
+
+
+class ForLoopListOpen(io.ComfyNode):
+    """
+    Opens a for-loop over one or more LIST inputs.
+
+    Wire flow_control to ForLoopListClose. item{i} outputs the current element,
+    and value{i} are optional feedback scalars carried and updated each cycle.
+
+    Iteration count matches the longest connected list; shorter lists repeat
+    their last item. Lists may contain any type (IMAGE, LATENT, INT, ...).
+    """
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ForLoopListOpen",
+            display_name="For Loop (List) Open",
+            category="looping/for",
+            description="Iterate the items of one or more LIST inputs, with optional feedback values.",
+            inputs=[
+                *[io.AnyType.Input(f"list{i}", optional=True,
+                                   tooltip="A LIST whose items are iterated one per cycle.")
+                  for i in range(FOR_LOOP_NUM_LIST_INPUTS)],
+                *[io.AnyType.Input(f"value{i}", optional=True,
+                                   tooltip="Initial value for a feedback variable that updates each cycle.")
+                  for i in range(FOR_LOOP_NUM_VALUE_INPUTS)],
+            ],
+            outputs=[
+                io.FlowControl.Output("flow_control"),
+                *[io.AnyType.Output(f"item{i}", tooltip="Current cycle's item from the matching list input.")
+                  for i in range(FOR_LOOP_NUM_LIST_INPUTS)],
+                *[io.AnyType.Output(f"value{i}", tooltip="Current value of the matching feedback variable.")
+                  for i in range(FOR_LOOP_NUM_VALUE_INPUTS)],
+                io.Int.Output("index", tooltip="Current iteration index (0-based)."),
+                io.Int.Output("total", tooltip="Total number of iterations (length of the longest list)."),
+            ],
+            hidden=[io.Hidden.unique_id],
+            is_input_list=True,
+            accept_all_inputs=True,
+        )
+
+    @classmethod
+    def execute(cls, **kwargs) -> io.NodeOutput:
+        # initial_value0 is injected by _WhileLoopClose on every iteration after
+        # the first; it carries the packed loop state. Absent on the first pass.
+        raw_state = kwargs.get("initial_value0")
+        state = _unwrap_list_input(raw_state)
+
+        # Lists arrive whole (is_input_list) and are re-supplied each iteration
+        # from the cached upstream, so we always read them directly from kwargs.
+        lists = []
+        for i in range(FOR_LOOP_NUM_LIST_INPUTS):
+            lst = kwargs.get(f"list{i}")
+            lists.append(lst if isinstance(lst, list) and len(lst) > 0 else None)
+
+        if isinstance(state, dict) and state.get("__for_state__"):
+            index = state["index"]
+            total = state["total"]
+            values = state["values"]
+        else:
+            # First pass: derive iteration count from the longest connected list.
+            total = max((len(lst) for lst in lists if lst is not None), default=0)
+            index = 0
+            values = [_unwrap_list_input(kwargs.get(f"value{i}")) for i in range(FOR_LOOP_NUM_VALUE_INPUTS)]
+
+        # Current item per list, repeating the last item for shorter lists.
+        items = []
+        for lst in lists:
+            if lst is None:
+                items.append(None)
+            else:
+                items.append(lst[index] if index < len(lst) else lst[-1])
+
+        loop_state = {"__for_state__": True, "index": index, "total": total, "values": values}
+        return io.NodeOutput(loop_state, *items, *values, index, total)
+
+
+class ForLoopListClose(io.ComfyNode):
+    """
+    Closes the loop started by ForLoopListOpen.
+    """
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ForLoopListClose",
+            display_name="For Loop (List) Close",
+            category="looping/for",
+            description="Close a For Loop (List); feeds values back and returns their final state.",
+            inputs=[
+                io.FlowControl.Input("flow_control", raw_link=True),
+                *[io.AnyType.Input(f"value{i}", optional=True, raw_link=True,
+                                   tooltip="Updated value of the matching feedback variable for the next cycle.")
+                  for i in range(FOR_LOOP_NUM_VALUE_INPUTS)],
+            ],
+            outputs=[
+                *[io.AnyType.Output(f"value{i}", tooltip="Final value of the matching feedback variable.")
+                  for i in range(FOR_LOOP_NUM_VALUE_INPUTS)],
+            ],
+            enable_expand=True,
+        )
+
+    @classmethod
+    def execute(cls, flow_control, **kwargs) -> io.NodeOutput:
+        graph = GraphBuilder()
+        open_id = flow_control[0]
+
+        # Current state from the open node (slot 0 = flow_control/state output).
+        unpack = graph.node("_ForStateUnpack", loop_state=[open_id, 0])
+        # unpack: 0=index, 1=total, 2..=value0..valueN
+
+        next_index = graph.node("_IntOperations", operation="add", a=unpack.out(0), b=1)
+
+        pack_inputs = {"index": next_index.out(0), "total": unpack.out(1)}
+        for i in range(FOR_LOOP_NUM_VALUE_INPUTS):
+            pack_inputs[f"value{i}"] = kwargs.get(f"value{i}")
+        pack = graph.node("_ForStatePack", **pack_inputs)
+        # pack: 0=loop_state, 1=should_continue
+
+        while_close = graph.node(
+            "_WhileLoopClose",
+            flow_control=flow_control,
+            condition=pack.out(1),
+            initial_value0=pack.out(0),
+        )
+
+        final = graph.node("_ForStateUnpack", loop_state=while_close.out(0))
+        results = [final.out(2 + i) for i in range(FOR_LOOP_NUM_VALUE_INPUTS)]
+        return io.NodeOutput(*results, expand=graph.finalize())
+
+
+class _ForStatePack(io.ComfyNode):
+    """Packs for-loop state (index, total, feedback values) into one dict and
+    reports whether another iteration should run."""
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="_ForStatePack",
+            display_name="For State Pack",
+            category="looping/for",
+            is_dev_only=True,
+            inputs=[
+                io.Int.Input("index"),
+                io.Int.Input("total"),
+                *[io.AnyType.Input(f"value{i}", optional=True) for i in range(FOR_LOOP_NUM_VALUE_INPUTS)],
+            ],
+            outputs=[
+                io.AnyType.Output("loop_state"),
+                io.Boolean.Output("should_continue"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, index, total, **kwargs) -> io.NodeOutput:
+        values = [kwargs.get(f"value{i}") for i in range(FOR_LOOP_NUM_VALUE_INPUTS)]
+        loop_state = {"__for_state__": True, "index": index, "total": total, "values": values}
+        # `index` here is the next iteration's index; stop once it reaches total.
+        return io.NodeOutput(loop_state, index < total)
+
+
+class _ForStateUnpack(io.ComfyNode):
+    """Unpacks for-loop state produced by ForLoopListOpen / _ForStatePack."""
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="_ForStateUnpack",
+            display_name="For State Unpack",
+            category="looping/for",
+            is_dev_only=True,
+            inputs=[io.AnyType.Input("loop_state")],
+            outputs=[
+                io.Int.Output("index"),
+                io.Int.Output("total"),
+                *[io.AnyType.Output(f"value{i}") for i in range(FOR_LOOP_NUM_VALUE_INPUTS)],
+            ],
+        )
+
+    @classmethod
+    def execute(cls, loop_state) -> io.NodeOutput:
+        index = loop_state["index"]
+        total = loop_state["total"]
+        values = loop_state["values"]
+        return io.NodeOutput(index, total, *values)
+
+
 class LoopExtension(ComfyExtension):
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
         return [
             TensorLoopOpen,
             TensorLoopClose,
+            ForLoopListOpen,
+            ForLoopListClose,
+            _ForStatePack,
+            _ForStateUnpack,
             _WhileLoopOpen,
             _WhileLoopClose,
             _AccumulateNode,
