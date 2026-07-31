@@ -776,12 +776,12 @@ class ForLoopListOpen(io.ComfyNode):
             category="looping/for",
             description="Iterate the items of one or more LIST inputs, with optional feedback values.",
             inputs=[
-                *[io.AnyType.Input(f"list{i}", optional=True,
-                                   tooltip="A LIST whose items are iterated one per cycle.")
-                  for i in range(FOR_LOOP_NUM_LIST_INPUTS)],
-                *[io.AnyType.Input(f"value{i}", optional=True,
-                                   tooltip="Initial value for a feedback variable that updates each cycle.")
-                  for i in range(FOR_LOOP_NUM_VALUE_INPUTS)],
+                io.Autogrow.Input("lists", template=io.Autogrow.TemplatePrefix(
+                    input=io.AnyType.Input("list", tooltip="A LIST whose items are iterated one per cycle."),
+                    prefix="list", min=0, max=FOR_LOOP_NUM_LIST_INPUTS)),
+                io.Autogrow.Input("values", template=io.Autogrow.TemplatePrefix(
+                    input=io.AnyType.Input("value", tooltip="Initial value for a feedback variable that updates each cycle."),
+                    prefix="value", min=0, max=FOR_LOOP_NUM_VALUE_INPUTS)),
             ],
             outputs=[
                 io.FlowControl.Output("flow_control"),
@@ -806,9 +806,10 @@ class ForLoopListOpen(io.ComfyNode):
 
         # Lists arrive whole (is_input_list) and are re-supplied each iteration
         # from the cached upstream, so we always read them directly from kwargs.
+        grown_lists = kwargs.get("lists") or {}
         lists = []
         for i in range(FOR_LOOP_NUM_LIST_INPUTS):
-            lst = kwargs.get(f"list{i}")
+            lst = grown_lists.get(f"list{i}")
             lists.append(lst if isinstance(lst, list) and len(lst) > 0 else None)
 
         if isinstance(state, dict) and state.get("__for_state__"):
@@ -818,7 +819,8 @@ class ForLoopListOpen(io.ComfyNode):
         else:
             total = max((len(lst) for lst in lists if lst is not None), default=0)
             index = 0
-            values = [_unwrap_list_input(kwargs.get(f"value{i}")) for i in range(FOR_LOOP_NUM_VALUE_INPUTS)]
+            grown_values = kwargs.get("values") or {}
+            values = [_unwrap_list_input(grown_values.get(f"value{i}")) for i in range(FOR_LOOP_NUM_VALUE_INPUTS)]
 
         items = []
         for lst in lists:
@@ -841,9 +843,10 @@ class ForLoopListClose(io.ComfyNode):
             description="Close a For Loop (List); feeds values back and returns their final state.",
             inputs=[
                 io.FlowControl.Input("flow_control", raw_link=True),
-                *[io.AnyType.Input(f"value{i}", optional=True, raw_link=True,
-                                   tooltip="Updated value of the matching feedback variable for the next cycle.")
-                  for i in range(FOR_LOOP_NUM_VALUE_INPUTS)],
+                io.Autogrow.Input("values", template=io.Autogrow.TemplatePrefix(
+                    input=io.AnyType.Input("value", raw_link=True,
+                                           tooltip="Updated value of the matching feedback variable for the next cycle."),
+                    prefix="value", min=0, max=FOR_LOOP_NUM_VALUE_INPUTS)),
             ],
             outputs=[
                 *[io.AnyType.Output(f"value{i}", tooltip="Final value of the matching feedback variable.")
@@ -863,9 +866,10 @@ class ForLoopListClose(io.ComfyNode):
 
         next_index = graph.node("_IntOperations", operation="add", a=unpack.out(0), b=1)
 
+        grown_values = kwargs.get("values") or {}
         pack_inputs = {"index": next_index.out(0), "total": unpack.out(1)}
         for i in range(FOR_LOOP_NUM_VALUE_INPUTS):
-            pack_inputs[f"value{i}"] = kwargs.get(f"value{i}")
+            pack_inputs[f"value{i}"] = grown_values.get(f"value{i}")
         pack = graph.node("_ForStatePack", **pack_inputs)
 
         while_close = graph.node(
