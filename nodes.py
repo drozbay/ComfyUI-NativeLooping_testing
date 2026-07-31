@@ -869,7 +869,10 @@ class ForLoopListClose(io.ComfyNode):
         grown_values = kwargs.get("values") or {}
         pack_inputs = {"index": next_index.out(0), "total": unpack.out(1)}
         for i in range(FOR_LOOP_NUM_VALUE_INPUTS):
-            pack_inputs[f"value{i}"] = grown_values.get(f"value{i}")
+            # An unconnected socket carries the current value forward instead of
+            # overwriting it with None.
+            updated = grown_values.get(f"value{i}")
+            pack_inputs[f"value{i}"] = updated if updated is not None else unpack.out(2 + i)
         pack = graph.node("_ForStatePack", **pack_inputs)
 
         while_close = graph.node(
