@@ -112,7 +112,6 @@ class TensorLoopOpen(io.ComfyNode):
 
 
 def _overlap_option(name, tooltip):
-    """DynamicCombo option with an overlap_frames count input."""
     return io.DynamicCombo.Option(name, [
         io.Int.Input("overlap_frames", default=8, min=1, tooltip=tooltip),
     ])
@@ -177,8 +176,7 @@ class TensorLoopClose(io.ComfyNode):
         if accumulate:
             to_accum = processed
             if overlap_frames > 0 and overlap_mode != "disabled":
-                # The first generation has no preceding chunk, so it is kept whole; only the seams
-                # of iterations 2+ are trimmed. start_trim is 0 on iteration 1 (a _BatchOps no-op).
+                # Iteration 1 has no preceding chunk — start_trim is 0 there, a _BatchOps no-op.
                 if overlap_mode == "start":
                     iter_index = graph.node("_IntOperations", a=unpack.out(4), b=unpack.out(0), operation="subtract")
                     not_first = graph.node("_IntOperations", a=iter_index.out(0), b=0, operation=">")
@@ -486,7 +484,6 @@ def _concat_tensor(a, b, dim):
             if ma is not None and mb is not None and ma.ndim == sa.ndim and mb.ndim == sb.ndim:
                 result["noise_mask"] = torch.cat([ma, mb], dim=dim)
             elif ma is not None and ma.ndim == sa.ndim:
-                # Per-frame mask can't cover the concatenated frames — drop it
                 result.pop("noise_mask", None)
         return result
     else:
@@ -576,7 +573,7 @@ class _AccumulationToImageBatch(io.ComfyNode):
                 result = items[0].copy()
                 result["samples"] = NestedTensor(catted)
                 result.pop("noise_mask", None)
-                # Only keep masks when every item has one, otherwise the mask wouldn't cover all frames
+                # a mask on only some items wouldn't cover all frames
                 masks = [item.get("noise_mask") for item in items]
                 if all(m is not None and _is_nested(m) for m in masks):
                     mask_catted = []
@@ -665,7 +662,6 @@ class _ImageAccumStatePack(io.ComfyNode):
 
     @classmethod
     def execute(cls, remaining, accum, previous_value, count, open_node_id, total_frames, prev_accumulated_count=0, blend_overlap=0) -> io.NodeOutput:
-        # Effective count: fade modes consume blend_overlap frames per seam in the post-loop blend
         accumulated_count = _accum_count(accum, blend_overlap)
 
         if total_frames > 0:
@@ -758,8 +754,8 @@ class _BatchOps(io.ComfyNode):
         return io.NodeOutput(batch)
 
 
-FOR_LOOP_NUM_LIST_INPUTS = 4    # number of LIST sockets to iterate
-FOR_LOOP_NUM_VALUE_INPUTS = 4   # number of scalar feedback sockets
+FOR_LOOP_NUM_LIST_INPUTS = 4
+FOR_LOOP_NUM_VALUE_INPUTS = 4
 
 def _unwrap_list_input(x):
     """Under is_input_list, unwrap 1-element scalar lists; empty lists become None."""
@@ -769,15 +765,8 @@ def _unwrap_list_input(x):
 
 
 class ForLoopListOpen(io.ComfyNode):
-    """
-    Opens a for-loop over one or more LIST inputs.
-
-    Wire flow_control to ForLoopListClose. item{i} outputs the current element,
-    and value{i} are optional feedback scalars carried and updated each cycle.
-
-    Iteration count matches the longest connected list; shorter lists repeat
-    their last item. Lists may contain any type (IMAGE, LATENT, INT, ...).
-    """
+    """Iterates one item per cycle from each connected list. Iteration count is the
+    longest connected list; shorter lists repeat their last item."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -827,12 +816,10 @@ class ForLoopListOpen(io.ComfyNode):
             total = state["total"]
             values = state["values"]
         else:
-            # First pass: derive iteration count from the longest connected list.
             total = max((len(lst) for lst in lists if lst is not None), default=0)
             index = 0
             values = [_unwrap_list_input(kwargs.get(f"value{i}")) for i in range(FOR_LOOP_NUM_VALUE_INPUTS)]
 
-        # Current item per list, repeating the last item for shorter lists.
         items = []
         for lst in lists:
             if lst is None:
@@ -845,10 +832,6 @@ class ForLoopListOpen(io.ComfyNode):
 
 
 class ForLoopListClose(io.ComfyNode):
-    """
-    Closes the loop started by ForLoopListOpen.
-    """
-
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -874,7 +857,7 @@ class ForLoopListClose(io.ComfyNode):
         graph = GraphBuilder()
         open_id = flow_control[0]
 
-        # Current state from the open node (slot 0 = flow_control/state output).
+        # slot 0 = flow_control carries the state dict
         unpack = graph.node("_ForStateUnpack", loop_state=[open_id, 0])
         # unpack: 0=index, 1=total, 2..=value0..valueN
 
@@ -884,7 +867,6 @@ class ForLoopListClose(io.ComfyNode):
         for i in range(FOR_LOOP_NUM_VALUE_INPUTS):
             pack_inputs[f"value{i}"] = kwargs.get(f"value{i}")
         pack = graph.node("_ForStatePack", **pack_inputs)
-        # pack: 0=loop_state, 1=should_continue
 
         while_close = graph.node(
             "_WhileLoopClose",
@@ -899,8 +881,6 @@ class ForLoopListClose(io.ComfyNode):
 
 
 class _ForStatePack(io.ComfyNode):
-    """Packs for-loop state (index, total, feedback values) into one dict and
-    reports whether another iteration should run."""
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
@@ -928,7 +908,6 @@ class _ForStatePack(io.ComfyNode):
 
 
 class _ForStateUnpack(io.ComfyNode):
-    """Unpacks for-loop state produced by ForLoopListOpen / _ForStatePack."""
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
